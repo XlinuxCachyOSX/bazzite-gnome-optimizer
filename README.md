@@ -64,10 +64,28 @@ bazzite-optimizer status               # che cosa è applicato adesso
 bazzite-optimizer apply                # menu di selezione (zenity o terminale)
 bazzite-optimizer apply fsr mangohud   # applica solo queste voci
 bazzite-optimizer apply --all          # l'intero catalogo (con conferma pericolo 4+)
+bazzite-optimizer env-now              # applica SUBITO le variabili (senza logout)
 bazzite-optimizer restore              # ripristina TUTTO ai valori originali
 bazzite-optimizer restore mangohud     # ripristina solo questa voce
 bazzite-optimizer menu                 # menu grafico / da terminale
 ```
+
+## Applicazione subito, senza logout
+
+`env-now` (eseguito **automaticamente alla fine di ogni `apply`**) spinge le variabili d'ambiente `environment.d` nella sessione corrente in quattro punti:
+
+| Dove | Effetto |
+| :--- | :--- |
+| `systemctl --user import-environment` | i servizi avviati da `systemd --user` le vedono subito |
+| `dbus-update-activation-environment` | le app attivate da D-Bus le vedono subito |
+| blocco in `~/.profile` e `~/.bashrc` | i **terminali nuovi** le vedono subito |
+| `Exec=env ...` nei `.desktop` di **Steam / Heroic / Lutris** | i giochi le vedono **riavviando il launcher** |
+
+Quindi: niente logout. Basta **riavviare Steam o Heroic** (se erano aperti, il tool te lo dice) e le variabili `WINE_FULLSCREEN_FSR*` e `MANGOHUD` sono attive.
+
+Le app già aperte non possono essere modificate su Wayland: vanno riavviate.
+
+`restore` rimuove tutto in modo simmetrico: unset dalla sessione, blocco rimosso dai file di shell, `.desktop` riportati all'originale (con backup in `~/.config/bazzite-gnome-optimizer/`).
 
 Senza interfaccia grafica né terminale (es. da uno script) il menu non si apre: usare `apply <id>`.
 
@@ -85,6 +103,7 @@ Ogni modifica viene salvata prima di essere applicata, in `~/.config/bazzite-gno
 - `state.power` — profilo di potenza precedente
 - `state.env` — variabili d'ambiente aggiunte
 - `state.sysctl` — parametri di sistema con il loro valore precedente
+- `*.desktop.orig` — backup dei file `.desktop` dei launcher toccati
 
 ```bash
 bazzite-optimizer restore          # tutto
@@ -94,7 +113,7 @@ bazzite-optimizer restore <id>     # una singola voce
 
 Le voci di **Sistema** richiedono `sudo`: se il comando viene eseguito senza terminale (script, launcher) non resta bloccato in attesa della password, fallisce subito con un avviso e tiene da parte il valore originale per il ripristino successivo.
 
-Dopo il ripristino, eseguire il **logout** perché le variabili d'ambiente tornino ai valori originali.
+Anche il ripristino delle variabili è **immediato** (unset di sessione, blocchi rimossi, `.desktop` riportati all'originale): non serve il logout.
 
 ## Estensioni che annullano le ottimizzazioni
 
@@ -116,7 +135,7 @@ Opzioni di avvio consigliate per i giochi in **Steam / Heroic**:
 gamemoderun mangohud %command%
 ```
 
-Le variabili scritte in `~/.config/environment.d/90-bazzite-gnome-optimizer.conf` hanno effetto al **prossimo login**, non subito.
+Le variabili scritte in `~/.config/environment.d/90-bazzite-gnome-optimizer.conf` vengono propagate **subito** da `env-now` (sessione, terminali, launcher): non serve il logout, basta riavviare Steam/Heroic.
 
 ## Avvertenze
 

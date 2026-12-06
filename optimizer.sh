@@ -187,7 +187,7 @@ apply_env() {
     fi
     printf '%s\n' "$pair" >> "$ENV_FILE"
     printf '%s\n' "$E_ID|$pair" >> "$STATE_ENV"
-    info "+ $pair (effetto al prossimo login)"
+    info "+ $pair"
   done
   return 0
 }
@@ -562,6 +562,7 @@ restore_all() {
 
   step "--- Variabili d'ambiente ---"
   restore_env_all
+  sync_live
 
   step "--- Sistema ---"
   restore_sysctl_all
@@ -569,6 +570,223 @@ restore_all() {
   rm -f "$BACKUP" "$STATE_UNITS" "$STATE_POWER" "$STATE_ENV"
   ok "Ripristino completo eseguito.
      Eseguire il logout per tornare ai valori originali delle variabili d'ambiente."
+}
+
+# ------------------------------------------- AMBIENTE APPLICATO "SUBITO"
+
+MARKER_START="# >>> bazzite-gnome-optimizer >>>"
+MARKER_END="# <<< bazzite-gnome-optimizer <<<"
+
+want_vars() {
+  [ -f "$ENV_FILE" ] || return 0
+  grep -vE '^[[:space:]]*(#|$)' "$ENV_FILE" || true
+}
+
+block_keys() {
+  [ -f "$HOME/.profile" ] || return 0
+  awk -v s="$MARKER_START" -v e="$MARKER_END" \
+      'index($0,s){k=1;next} index($0,e){k=0;next} k && /=/ {split($0,a,"="); print a[1]}' \
+      "$HOME/.profile" || true
+}
+
+write_env_block() {
+  local file="$1"; shift
+  local tmp="$file.tmp.$$" cur=""
+  if [ -f "$file" ]; then
+    cur="$(awk -v s="$MARKER_START" -v e="$MARKER_END" \
+        'index($0,s){k=1;next} index($0,e){k=0;next} k{print}' "$file" 2>/dev/null || true)"
+  fi
+  if [ "$cur" = "$(printf '%s\n' "$@")" ]; then
+    info "= blocco gia presente in ${file/#$HOME/\~}"
+    return 0
+  fi
+  if [ -f "$file" ]; then
+    awk -v s="$MARKER_START" -v e="$MARKER_END" \
+        'index($0,s){skip=1;next} index($0,e){skip=0;next} !skip' "$file" > "$tmp"
+  else
+    : > "$tmp"
+  fi
+  {
+    printf '%s\n' "$MARKER_START"
+    printf '%s\n' "$@"
+    printf '%s\n' "$MARKER_END"
+  } >> "$tmp"
+  mv -f "$tmp" "$file"
+  info "+ variabili scritte in ${file/#$HOME/\~} (valgono per i terminali nuovi)"
+}
+
+remove_env_block() {
+  local file="$1" tmp="$file.tmp.$$"
+  [ -f "$file" ] || return 0
+  if ! grep -qF "$MARKER_START" "$file" 2>/dev/null; then return 0; fi
+  awk -v s="$MARKER_START" -v e="$MARKER_END" \
+      'index($0,s){skip=1;next} index($0,e){skip=0;next} !skip' "$file" > "$tmp"
+  mv -f "$tmp" "$file"
+  info "- blocco rimosso da ${file/#$HOME/\~}"
+}
+
+MANAGED_KEYS=()
+
+exec_has_managed() {
+  local f="$1" line k
+  [ -f "$f" ] || return 1
+  line="$(grep -m1 '^Exec=' "$f" 2>/dev/null || true)"
+  [ -n "$line" ] || return 1
+  for k in "${MANAGED_KEYS[@]}"; do
+    case "$line" in
+      *" $k="*|*"Exec=$k="*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+patch_launchers() {
+  local -a want=("$@")
+  local name over orig exec_line tmp
+  for name in steam.desktop com.heroicgameslauncher.hgl.desktop heroic.desktop lutris.desktop; do
+    over="$HOME/.local/share/applications/$name"
+    orig=""
+
+    # sorgente sempre pulita: backup valido > override nostro > file utente > file di sistema
+    local backup="$CONF_DIR/$name.orig"
+    if [ -f "$backup" ]; then
+      if exec_has_managed "$backup"; then
+        rm -f "$backup"          # backup corrotto da una vecchia versione
+      else
+        orig="$backup"
+      fi
+    fi
+    if [ -z "${orig:-}" ]; then
+      if [ -f "$over" ] && exec_has_managed "$over" && [ -f "/usr/share/applications/$name" ]; then
+        orig="/usr/share/applications/$name"
+      elif [ -f "$over" ]; then
+        orig="$over"
+      elif [ -f "/usr/share/applications/$name" ]; then
+        orig="/usr/share/applications/$name"
+      else
+        continue
+      fi
+    fi
+
+    exec_line="$(grep -m1 '^Exec=' "$orig" 2>/dev/null | cut -d= -f2- || true)"
+    [ -n "$exec_line" ] || continue
+    case "$exec_line" in env\ *) exec_line="${exec_line#env }";; esac
+
+    if [ "${#want[@]}" -eq 0 ]; then
+      # ripristino: torna al file originale solo se contiene le nostre chiavi
+      if exec_has_managed "$over"; then
+        if [ -f "$CONF_DIR/$name.orig" ]; then
+          cp -p "$CONF_DIR/$name.orig" "$over"
+          rm -f "$CONF_DIR/$name.orig"
+          info "- launcher $name ripristinato (file originale)"
+        elif [ -f "/usr/share/applications/$name" ]; then
+          rm -f "$over"
+          info "- launcher $name ripristinato"
+        fi
+      fi
+      continue
+    fi
+
+    # se tocchiamo il file dell'utente, conservane prima una copia
+    if [ "$orig" = "$over" ] && [ ! -f "$CONF_DIR/$name.orig" ]; then
+      cp -p "$over" "$CONF_DIR/$name.orig"
+      info "+ backup di $name salvato in ~/.config/$APP/"
+    fi
+
+    tmp="$over.tmp.$$"
+    awk -v ne="Exec=env ${want[*]} $exec_line" \
+        '/^Exec=/{if(!done){print ne; done=1}; next} {print}' "$orig" > "$tmp"
+    mv -f "$tmp" "$over"
+    chmod --reference="$orig" "$over" 2>/dev/null || true
+    info "+ $name: variabili inserite nel comando di avvio"
+  done
+  command -v update-desktop-database >/dev/null 2>&1 \
+    && update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+
+  if [ "${#want[@]}" -gt 0 ]; then
+    if pgrep -x steam >/dev/null 2>&1 || pgrep -x Steam >/dev/null 2>&1; then
+      info "nota: Steam e' in esecuzione → riavvialo per farle valere"
+    fi
+    if pgrep -f "Heroic|heroic" >/dev/null 2>&1; then
+      info "nota: Heroic e' in esecuzione → riavvialo per farle valere"
+    fi
+  fi
+  return 0
+}
+
+sync_live() {
+  local line k
+  local -a want=() wantkeys=() oldkeys=()
+
+  while IFS= read -r line; do
+    if [ -n "$line" ]; then want+=("$line"); fi
+  done < <(want_vars)
+  for line in "${want[@]}"; do wantkeys+=("${line%%=*}"); done
+  while IFS= read -r line; do
+    if [ -n "$line" ]; then oldkeys+=("$line"); fi
+  done < <(block_keys)
+
+  # chiavi che gestiamo noi (presenti ora o in precedenza)
+  MANAGED_KEYS=()
+  for k in "${wantkeys[@]}"; do MANAGED_KEYS+=("$k"); done
+  for k in "${oldkeys[@]}"; do
+    case " ${MANAGED_KEYS[*]:-} " in
+      *" $k "*) ;;
+      *) MANAGED_KEYS+=("$k") ;;
+    esac
+  done
+
+  step "--- Applicazione subito (senza logout) ---"
+
+  # 1) rimuovi dalla sessione le chiavi non piu' volute
+  for k in "${oldkeys[@]}"; do
+    case " ${wantkeys[*]:-} " in
+      *" $k "*) ;;
+      *)
+        systemctl --user unset-environment "$k" 2>/dev/null || true
+        if have dbus-update-activation-environment; then
+          dbus-update-activation-environment --systemd --unset-env="$k" 2>/dev/null || true
+        fi
+        info "- $k rimossa dalla sessione" ;;
+    esac
+  done
+
+  # 2) importa quelle volute nel manager systemd e in D-Bus
+  if [ "${#want[@]}" -gt 0 ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    set +a
+    if systemctl --user import-environment "${wantkeys[@]}" 2>/dev/null; then
+      info "+ ${wantkeys[*]} → sessione systemd --user"
+    else
+      warn "impossibile importare nel manager systemd --user"
+    fi
+    if have dbus-update-activation-environment; then
+      dbus-update-activation-environment --systemd "${wantkeys[@]}" 2>/dev/null \
+        && info "+ ${wantkeys[*]} → ambiente di attivazione D-Bus" || true
+    fi
+  else
+    info "- nessuna variabile da applicare"
+  fi
+
+  # 3) terminali nuovi (.profile / .bashrc)
+  if [ "${#want[@]}" -gt 0 ]; then
+    write_env_block "$HOME/.profile" "${want[@]}"
+    write_env_block "$HOME/.bashrc" "${want[@]}"
+  else
+    remove_env_block "$HOME/.profile"
+    remove_env_block "$HOME/.bashrc"
+  fi
+
+  # 4) launcher dei giochi (Steam, Heroic, Lutris): effetivo al riavvio del launcher
+  if [ "${#want[@]}" -gt 0 ]; then
+    patch_launchers "${want[@]}"
+  else
+    patch_launchers
+  fi
+
+  return 0
 }
 
 # ------------------------------------------------------------------ STATO
@@ -761,8 +979,8 @@ apply_ids() {
       warn "ottimizzazione sconosciuta: $id"
     fi
   done
+  if [ -n "$(want_vars)" ]; then sync_live; fi
   ok "$n voce/i elaborate.
-     Le variabili d'ambiente avranno effetto al prossimo logout.
      Ripristino di questa voce:  bazzite-optimizer restore <id>
      Ripristino completo:        bazzite-optimizer restore"
 }
@@ -787,16 +1005,18 @@ cmd_apply() {
 }
 
 restore_ids() {
-  local id
+  local id did_env=0
   mkdir -p "$CONF_DIR"
   for id in "$@"; do
     if find_entry "$id"; then
       printf '\n[%s] %s   (pericolo %s/5 · beneficio %s/5)\n' "$E_ID" "$E_NAME" "$E_DANGER" "$E_BENEFIT"
       restore_item
+      if [ "$E_TYPE" = "env" ]; then did_env=1; fi
     else
       warn "ottimizzazione sconosciuta: $id"
     fi
   done
+  if [ "$did_env" = 1 ]; then sync_live; fi
   ok "Ripristino completato per le voci richieste."
 }
 
@@ -820,12 +1040,14 @@ Uso: bazzite-optimizer [comando] [id ...]
   apply [id ...]      applica: senza id apre il menu di selezione
   apply --all         applica l'intero catalogo
   restore [id ...]    ripristina: senza id ripristina tutto
+  env-now             applica subito le variabili d'ambiente (senza logout)
   menu                menu grafico (zenity) o da terminale
   help                questo aiuto
 
 Esempi:
   bazzite-optimizer apply animations fsr
   bazzite-optimizer apply mangohud swappiness
+  bazzite-optimizer env-now
   bazzite-optimizer restore mangohud
 EOF
 }
@@ -836,13 +1058,14 @@ menu() {
     choice="$(zenity --list --radiolist \
       --title="Bazzite GNOME Optimizer" \
       --text="Scegli un'operazione:" \
-      --width=620 --height=340 \
+      --width=620 --height=400 \
       --column=" " --column="ID" --column="Operazione" --column="Descrizione" \
       --hide-column=2 --print-column=2 \
       TRUE  "apply"        "Applica (scegli tu)"      "Menu con pericolo e beneficio di ogni voce" \
       FALSE "apply-all"    "Applica tutto"            "L'intero catalogo, con conferma se c'e pericolo 4+" \
       FALSE "restore-one"  "Ripristina (scegli tu)"   "Solo le voci che sono applicate" \
       FALSE "restore-all"  "Ripristina tutto"         "Torna ai valori originali di tutto" \
+      FALSE "env-now"      "Applica subito (senza logout)" "Spinge le variabili in sessione, terminali e launcher" \
       FALSE "list"         "Catalogo e rank"          "Elenco completo senza modificare nulla" \
       FALSE "status"       "Stato attuale"            "Che cosa e applicato adesso")" || exit 0
     case "$choice" in
@@ -850,6 +1073,7 @@ menu() {
       apply-all)   cmd_apply --all ;;
       restore-one) cmd_restore_pick ;;
       restore-all) restore_all ;;
+      env-now)     sync_live ;;
       list)        list_cmd ;;
       status)      status ;;
       *)           exit 0 ;;
@@ -861,6 +1085,7 @@ menu() {
       "Applica tutto" \
       "Ripristina (scegli tu)" \
       "Ripristina tutto" \
+      "Applica subito (senza logout)" \
       "Catalogo e rank" \
       "Stato attuale" \
       "Esci"; do
@@ -869,9 +1094,10 @@ menu() {
         2) cmd_apply --all; break ;;
         3) cmd_restore_pick; break ;;
         4) restore_all; break ;;
-        5) list_cmd; break ;;
-        6) status; break ;;
-        7) break ;;
+        5) sync_live; break ;;
+        6) list_cmd; break ;;
+        7) status; break ;;
+        8) break ;;
         *) echo "scelta non valida" ;;
       esac
     done
@@ -887,6 +1113,7 @@ case "${1:-menu}" in
   apply)                 shift; cmd_apply "$@" ;;
   restore|uninstall)     shift; if [ $# -eq 0 ]; then restore_all; else restore_ids "$@"; fi ;;
   restore-ids)           shift; restore_ids "$@" ;;
+  env-now|env)           sync_live ;;
   list|lista)            list_cmd ;;
   status|stato)          status ;;
   menu)                  menu ;;
