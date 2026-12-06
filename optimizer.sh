@@ -12,9 +12,22 @@ STATE_UNITS="$CONF_DIR/state.units"
 STATE_POWER="$CONF_DIR/state.power"
 STATE_ENV="$CONF_DIR/state.env"
 STATE_SYSCTL="$CONF_DIR/state.sysctl"
+STATE_APPDESK="$CONF_DIR/state.appdesk"
+APPVARS_DIR="$CONF_DIR/appvars"
+STATE_FLATPAK="$CONF_DIR/state.flatpak"
+STATE_WATCH="$CONF_DIR/state.watch"
+STATE_BOOST="$CONF_DIR/state.boost"
+PROCS_FILE="$CONF_DIR/game-mode.procs"
+WATCH_UNIT="$HOME/.config/systemd/user/bazzite-game-mode.service"
+WATCH_BIN="$HOME/.local/bin/bazzite-game-mode"
+BOOST_HELPER="/etc/bazzite-game-boost-gov"
+BOOST_SUDOERS="/etc/sudoers.d/bazzite-game-boost"
 ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/environment.d/90-$APP.conf"
 SYSCTL_FILE="/etc/sysctl.d/99-$APP.conf"
 GOV_FILE="/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+
+# launcher toccati dalle variabili globali (distinti dai launcher per-gioco)
+GLOBAL_LAUNCHERS="steam.desktop com.heroicgameslauncher.hgl.desktop heroic.desktop lutris.desktop"
 
 # id | gruppo | nome | pericolo | beneficio | tipo | parametri | descrizione
 CATALOG=(
@@ -38,6 +51,10 @@ CATALOG=(
 "governor|Sistema|Governo CPU performance|4|3|governor|governor|CPU sempre al massimo: piu calore e consumo (laptop: batteria molto piu veloce)"
 "trim|Manutenzione|TRIM immediato sui dischi SSD|1|2|action|trim|Pulisce subito lo spazio libero degli SSD (operazione una tantum)"
 "journal|Manutenzione|Journal di sistema pulito|1|2|action|journal|Cancella i log di sistema piu vecchi di 14 giorni (una tantum)"
+"sober-hud|Giochi specifici|MangoHud in Sober (Roblox)|1|3|appenv|desktop:sober-mini.desktop,Sober-Mini.desktop@MANGOHUD=1+flatpak:org.vinegarhq.Sober@MANGOHUD=1|FPS e statistiche solo in Roblox, toccando il flatpak e i launcher di Sober"
+"heroic-env|Giochi specifici|FSR + MangoHud solo per Heroic/Fortnite|1|4|appenv|desktop:heroic.desktop@WINE_FULLSCREEN_FSR=1;WINE_FULLSCREEN_FSR_STRENGTH=5;MANGOHUD=1|Piu FPS in Fortnite via Heroic: resta attivo anche se togli le variabili globali"
+"game-mode|Giochi specifici|Game Mode automatico|2|4|watch||Notifiche e sospensione disattivate SOLO mentre Sober/Heroic/Fortnite girano, con ripristino automatico all'uscita"
+"game-boost|Giochi specifici|Boost CPU durante i giochi (serve root)|4|4|boost||Governo performance solo durante i giochi: installa un helper con sudoers, si disattiva da solo uscendo dal gioco"
 )
 
 IDS=()
@@ -56,8 +73,10 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 # sudo non bloccabile: da terminale chiede la password una volta,
 # senza terminale fallisce subito invece di restare in attesa.
+# (si guarda anche stdout: con stdin incanalato da un pipe siamo comunque
+#  in un terminale, altrimenti 'printf | run_sudo tee' fallirebbe sempre)
 run_sudo() {
-  if [ -t 0 ]; then
+  if [ -t 0 ] || [ -t 1 ]; then
     sudo -v || return 1
   fi
   sudo -n "$@" 2>/dev/null
@@ -101,6 +120,17 @@ item_applied() {
       [ -f "$STATE_SYSCTL" ] \
         && grep -q "^scaling_governor|" "$STATE_SYSCTL" 2>/dev/null \
         && [ "$(cat "$GOV_FILE" 2>/dev/null || echo "")" = "performance" ] ;;
+    appenv)
+      local okd=1 okf=1
+      case "$E_PARAMS" in
+        *desktop:*) [ -f "$STATE_APPDESK" ] && grep -q "^${E_ID}|desktop|" "$STATE_APPDESK" 2>/dev/null || okd=0 ;;
+      esac
+      case "$E_PARAMS" in
+        *flatpak:*) [ -f "$STATE_FLATPAK" ] && grep -q "^${E_ID}|" "$STATE_FLATPAK" 2>/dev/null || okf=0 ;;
+      esac
+      [ "$okd" = 1 ] && [ "$okf" = 1 ] ;;
+    watch)   [ -f "$STATE_WATCH" ] ;;
+    boost)   [ -f "$STATE_BOOST" ] ;;
     *)
       return 1 ;;
   esac
@@ -307,6 +337,389 @@ apply_action() {
   return 0
 }
 
+# ---------------------------------------------- GIOCHI SPECIFICI: per-app
+
+# legge la prima riga Exec= di un file .desktop
+desktop_exec_line() {
+  grep -m1 '^Exec=' "$1" 2>/dev/null | cut -d= -f2- || true
+}
+
+# rimuove dal comando le assegnazioni delle chiavi date (e un eventuale 'env')
+strip_keys_from_exec() {
+  local line="$1"; shift
+  local -a toks=() keep=()
+  local tok key k mine assign=1
+  read -ra toks <<< "$line"
+  for tok in "${toks[@]}"; do
+    if [ "$assign" = 1 ]; then
+      case "$tok" in
+        env) continue ;;
+        *=*)
+          key="${tok%%=*}"; mine=0
+          for k in "$@"; do
+            if [ "$k" = "$key" ]; then mine=1; break; fi
+          done
+          [ "$mine" = 1 ] && continue
+          keep+=("$tok"); continue ;;
+        *) assign=0 ;;
+      esac
+    fi
+    keep+=("$tok")
+  done
+  (IFS=' '; printf '%s' "${keep[*]}")
+}
+
+# assicura che le chiavi siano nel comando di avvio del launcher
+# $1 = nome file .desktop, resto = chiavi K=V
+desktop_ensure_vars() {
+  local name="$1"; shift
+  local over="$HOME/.local/share/applications/$name" src line tmp
+  if [ -f "$over" ]; then src="$over"
+  elif [ -f "/usr/share/applications/$name" ]; then src="/usr/share/applications/$name"
+  else return 0; fi
+  line="$(desktop_exec_line "$src")"
+  [ -n "$line" ] || return 0
+
+  local k key missing=() present=()
+  for k in "$@"; do
+    key="${k%%=*}"
+    case "$line" in
+      *"$key="*) present+=("$k") ;;
+      *)         missing+=("$k") ;;
+    esac
+  done
+  if [ "${#missing[@]}" -eq 0 ]; then
+    info "= gia presenti su $name: ${present[*]}"
+    return 0
+  fi
+  if [ "$src" != "$over" ]; then
+    mkdir -p "$(dirname "$over")"
+    cp -p "$src" "$over"
+  fi
+  tmp="$over.tmp.$$"
+  awk -v ne="Exec=env ${missing[*]} $line" \
+      '/^Exec=/{if(!done){print ne; done=1}; next} {print}' "$src" > "$tmp"
+  mv -f "$tmp" "$over"
+  chmod --reference="$src" "$over" 2>/dev/null || true
+  info "+ ${missing[*]} → $name"
+  return 0
+}
+
+# toglie dal launcher le chiavi indicate (quelle protette da un'altra voce
+# vengono lasciate invariati)
+# $1 = nome file .desktop, resto = chiavi
+desktop_remove_vars() {
+  local name="$1"; shift
+  [ "$#" -gt 0 ] || return 0
+  local over="$HOME/.local/share/applications/$name" sys="/usr/share/applications/$name"
+  local line new tmp k
+  [ -f "$over" ] || return 0
+  line="$(desktop_exec_line "$over")"
+  [ -n "$line" ] || return 0
+
+  local -a keep=()
+  for k in "$@"; do
+    if protected_desktop_key "$name" "$k"; then
+      info "= $k su $name tenuta (la usa un'altra voce)"
+    else
+      keep+=("$k")
+    fi
+  done
+  [ "${#keep[@]}" -gt 0 ] || return 0
+
+  new="$(strip_keys_from_exec "$line" "${keep[@]}")"
+  if [ "$new" = "$line" ]; then
+    info "= nessuna variabile da rimuovere su $name"
+    return 0
+  fi
+  tmp="$over.tmp.$$"
+  awk -v ne="Exec=$new" \
+      '/^Exec=/{if(!done){print ne; done=1}; next} {print}' "$over" > "$tmp"
+  mv -f "$tmp" "$over"
+
+  # se il contenuto coincide con quello di sistema, l'override non serve piu'
+  if [ -f "$sys" ] && [ "$(desktop_exec_line "$over")" = "$(desktop_exec_line "$sys")" ]; then
+    rm -f "$over"
+    info "- $name ripristinato al file di sistema"
+  else
+    info "- variabili rimosse da $name"
+  fi
+  return 0
+}
+
+# chiavi che non si possono togliere perche' le usa un'altra voce sullo stesso file
+protected_desktop_key() {
+  local file="$1" key="$2"
+  case " $GLOBAL_LAUNCHERS " in
+    *" $file "*)
+      if [ -f "$STATE_ENV" ] && grep -q "|${key}=" "$STATE_ENV" 2>/dev/null; then
+        return 0
+      fi ;;
+  esac
+  if [ -f "$STATE_APPDESK" ] && grep -q "|desktop|${file}|${key}$" "$STATE_APPDESK" 2>/dev/null \
+     && ! grep -q "^${E_ID}|desktop|${file}|${key}$" "$STATE_APPDESK" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+protected_flatpak_key() {
+  local ref="$1" key="$2"
+  if [ -f "$STATE_FLATPAK" ] && grep -q "|${ref}|${key}$" "$STATE_FLATPAK" 2>/dev/null \
+     && ! grep -q "^${E_ID}|${ref}|${key}$" "$STATE_FLATPAK" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+apply_appenv() {
+  local seg rest kind targets vars k t
+  local -a segs=() tf=() keys=()
+  local any=0
+
+  IFS='+' read -ra segs <<< "$E_PARAMS"
+  for seg in "${segs[@]}"; do
+    rest="${seg%%@*}"
+    vars="${seg#*@}"
+    kind="${rest%%:*}"
+    targets="${rest#*:}"
+    keys=()
+    IFS=';' read -ra keys <<< "$vars"
+
+    case "$kind" in
+      desktop)
+        IFS=',' read -ra tf <<< "$targets"
+        for t in "${tf[@]}"; do
+          if [ ! -f "$HOME/.local/share/applications/$t" ] && [ ! -f "/usr/share/applications/$t" ]; then
+            info "- launcher $t non presente, saltato"
+            continue
+          fi
+          desktop_ensure_vars "$t" "${keys[@]}"
+          for k in "${keys[@]}"; do
+            grep -qxF "$E_ID|desktop|$t|${k%%=*}" "$STATE_APPDESK" 2>/dev/null \
+              || printf '%s|desktop|%s|%s\n' "$E_ID" "$t" "${k%%=*}" >> "$STATE_APPDESK"
+          done
+          any=1
+        done ;;
+      flatpak)
+        if ! have flatpak; then
+          info "- flatpak non installato, saltato"
+          continue
+        fi
+        IFS=',' read -ra tf <<< "$targets"
+        for t in "${tf[@]}"; do
+          if ! flatpak info "$t" >/dev/null 2>&1; then
+            info "- $t non installato, saltato"
+            continue
+          fi
+          for k in "${keys[@]}"; do
+            if grep -q "^${k%%=*}=" "$HOME/.local/share/flatpak/overrides/$t" 2>/dev/null; then
+              info "= gia presente: $k → flatpak $t"
+            elif flatpak override --user --env="$k" "$t" >/dev/null 2>&1; then
+              info "+ $k → flatpak $t"
+            else
+              warn "impossibile impostare $k su $t"
+              continue
+            fi
+            grep -qxF "$E_ID|$t|$k" "$STATE_FLATPAK" 2>/dev/null \
+              || printf '%s|%s|%s\n' "$E_ID" "$t" "$k" >> "$STATE_FLATPAK"
+            any=1
+          done
+        done ;;
+      *)
+        warn "segmento sconosciuto: $kind" ;;
+    esac
+  done
+  if [ "$any" = 0 ]; then
+    info "- nessun target trovato per questa voce"
+  fi
+  return 0
+}
+
+# ---------------------------------------------- GAME MODE (solo durante i giochi)
+
+write_game_mode_bin() {
+  mkdir -p "$(dirname "$WATCH_BIN")"
+  cat > "$WATCH_BIN" << 'WATCHER'
+#!/usr/bin/env bash
+# bazzite-game-mode — ottimizza la sessione SOLO mentre i giochi girano.
+# Installato da bazzite-gnome-optimizer (voce "game-mode").
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/bazzite-gnome-optimizer"
+STATE="$CONF/game-mode.state"
+BOOST="/etc/bazzite-game-boost-gov"
+PAT='[Ss]ober|[Rr]oblox|[Hh]eroic|[Ff]ortnite'
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
+
+save_state() {
+  [ -f "$STATE" ] && return 0
+  {
+    printf 'show-banners|%s\n' "$(gsettings get org.gnome.desktop.notifications show-banners 2>/dev/null)"
+    printf 'idle-delay|%s\n' "$(gsettings get org.gnome.desktop.session idle-delay 2>/dev/null)"
+    printf 'sleep-ac|%s\n' "$(gsettings get org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 2>/dev/null)"
+  } > "$STATE"
+}
+
+game_on() {
+  save_state
+  gsettings set org.gnome.desktop.notifications show-banners false 2>/dev/null || true
+  gsettings set org.gnome.desktop.session idle-delay uint32 0 2>/dev/null || true
+  gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type "'nothing'" 2>/dev/null || true
+  if [ -x "$BOOST" ]; then sudo -n "$BOOST" on >/dev/null 2>&1 || true; fi
+}
+
+game_off() {
+  [ -f "$STATE" ] || return 0
+  local k v
+  while IFS='|' read -r k v; do
+    [ -n "$k" ] || continue
+    case "$k" in
+      show-banners) gsettings set org.gnome.desktop.notifications show-banners "$v" 2>/dev/null || true ;;
+      idle-delay)   gsettings set org.gnome.desktop.session idle-delay "$v" 2>/dev/null || true ;;
+      sleep-ac)     gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type "$v" 2>/dev/null || true ;;
+    esac
+  done < "$STATE"
+  if [ -x "$BOOST" ]; then sudo -n "$BOOST" off >/dev/null 2>&1 || true; fi
+  rm -f "$STATE"
+}
+
+trap 'game_off; exit 0' TERM INT
+
+in_game=0
+while true; do
+  if pgrep -f "$PAT" >/dev/null 2>&1; then
+    if [ "$in_game" = 0 ]; then game_on; in_game=1; fi
+  else
+    if [ "$in_game" = 1 ]; then game_off; in_game=0; fi
+  fi
+  sleep 2
+done
+WATCHER
+  chmod +x "$WATCH_BIN"
+}
+
+revert_game_state() {
+  # stessi valori del watcher: usato se il servizio viene fermato durante un gioco
+  local k v
+  [ -f "$CONF_DIR/game-mode.state" ] || return 0
+  while IFS='|' read -r k v; do
+    [ -n "$k" ] || continue
+    case "$k" in
+      show-banners) gsettings set org.gnome.desktop.notifications show-banners "$v" 2>/dev/null || true ;;
+      idle-delay)   gsettings set org.gnome.desktop.session idle-delay "$v" 2>/dev/null || true ;;
+      sleep-ac)     gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type "$v" 2>/dev/null || true ;;
+    esac
+  done < "$CONF_DIR/game-mode.state"
+  if [ -f "$STATE_BOOST" ] && [ -x "$BOOST_HELPER" ]; then
+    run_sudo "$BOOST_HELPER" off >/dev/null 2>&1 || true
+  fi
+  rm -f "$CONF_DIR/game-mode.state" "$PROCS_FILE"
+  info "+ valori di sessione ripristinati"
+  return 0
+}
+
+apply_watch() {
+  if [ -f "$STATE_WATCH" ] && systemctl --user is-enabled bazzite-game-mode.service >/dev/null 2>&1; then
+    info "= gia installato e attivo"
+    return 0
+  fi
+  write_game_mode_bin
+  mkdir -p "$(dirname "$WATCH_UNIT")"
+  cat > "$WATCH_UNIT" << UNIT
+[Unit]
+Description=Bazzite game mode (ottimizza la sessione mentre giochi)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/bazzite-game-mode
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  if systemctl --user enable --now bazzite-game-mode.service >/dev/null 2>&1; then
+    printf 'attivo\n' > "$STATE_WATCH"
+    info "+ game mode attivo: notifiche e sospensione disattivate SOLO durante i giochi"
+    info "  (i valori tornano indietro appena esce il gioco)"
+  else
+    warn "impossibile avviare il servizio di game mode"
+    rm -f "$WATCH_UNIT" "$WATCH_BIN"
+  fi
+  return 0
+}
+
+# ---------------------------------------------- BOOST CPU DURANTE I GIOCHI
+
+BOOST_HELPER_BODY='#!/usr/bin/env bash
+# bazzite-game-boost-gov — helper root (installato da bazzite-gnome-optimizer)
+# on  -> salva i governor attuali e passa a performance
+# off -> rimette i governor salvati
+STATE=/run/bazzite-game-boost-gov.state
+case "${1:-}" in
+  on)
+    [ -f "$STATE" ] && exit 0
+    : > "$STATE"
+    for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+      [ -e "$f" ] || continue
+      printf "%s|%s\n" "$f" "$(cat "$f")" >> "$STATE"
+      printf "performance\n" > "$f" 2>/dev/null || true
+    done
+    ;;
+  off)
+    [ -f "$STATE" ] || exit 0
+    while IFS="|" read -r f g; do
+      [ -n "$f" ] && printf "%s\n" "$g" > "$f" 2>/dev/null || true
+    done < "$STATE"
+    rm -f "$STATE"
+    ;;
+  *) echo "uso: $0 on|off" >&2; exit 2 ;;
+esac'
+
+apply_boost() {
+  if [ -f "$STATE_BOOST" ]; then
+    info "= gia installato"
+    return 0
+  fi
+  if [ ! -f "$GOV_FILE" ]; then
+    info "- cpufreq non disponibile, saltato"
+    return 0
+  fi
+  if ! grep -qw "performance" /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null; then
+    info "- governor 'performance' non disponibile su questa CPU, saltato"
+    return 0
+  fi
+  if [ ! -t 0 ] && [ ! -t 1 ] && ! sudo -n true 2>/dev/null; then
+    warn "serve la password sudo: rieseguire da un terminale"
+    return 0
+  fi
+
+  if ! printf '%s\n' "$BOOST_HELPER_BODY" | run_sudo tee "$BOOST_HELPER" >/dev/null; then
+    warn "impossibile installare $BOOST_HELPER (serve la password sudo)"
+    return 0
+  fi
+  run_sudo chmod 755 "$BOOST_HELPER" >/dev/null 2>&1 || true
+
+  local u tmp
+  u="$(id -un)"
+  tmp="$CONF_DIR/sudoers.tmp.$$"
+  mkdir -p "$CONF_DIR"
+  printf '%s ALL=(root) NOPASSWD: %s on, %s off\n' "$u" "$BOOST_HELPER" "$BOOST_HELPER" > "$tmp"
+  if run_sudo install -m 0440 "$tmp" "$BOOST_SUDOERS" >/dev/null 2>&1 \
+     && run_sudo visudo -cf "$BOOST_SUDOERS" >/dev/null 2>&1; then
+    rm -f "$tmp"
+    printf '%s\n' "$u" > "$STATE_BOOST"
+    info "+ helper installato: governor performance SOLO durante i giochi"
+    info "  (serve anche 'game-mode' per l'accensione automatica)"
+  else
+    rm -f "$tmp"
+    run_sudo rm -f "$BOOST_SUDOERS" "$BOOST_HELPER" 2>/dev/null || true
+    warn "installazione dell'helper non riuscita, tutto annullato"
+  fi
+  return 0
+}
+
 apply_item() {
   case "$E_TYPE" in
     gset)     apply_gset ;;
@@ -316,6 +729,9 @@ apply_item() {
     sysctl)   apply_sysctl ;;
     governor) apply_governor ;;
     action)   apply_action ;;
+    appenv)   apply_appenv ;;
+    watch)    apply_watch ;;
+    boost)    apply_boost ;;
     *)        warn "tipo sconosciuto: $E_TYPE" ;;
   esac
 }
@@ -507,6 +923,120 @@ restore_power_item() {
   return 0
 }
 
+restore_appenv_item() {
+  local kind file key ref any=0
+
+  if [ -f "$STATE_APPDESK" ]; then
+    local tmp="$STATE_APPDESK.tmp"
+    : > "$tmp"
+    while IFS='|' read -r id kind file key; do
+      [ -n "${id:-}" ] || continue
+      if [ "$id" != "$E_ID" ]; then
+        printf '%s|%s|%s|%s\n' "$id" "$kind" "$file" "$key" >> "$tmp"
+        continue
+      fi
+      any=1
+      if [ "$kind" = "desktop" ]; then
+        desktop_remove_vars "$file" "$key"
+      fi
+    done < "$STATE_APPDESK"
+    mv -f "$tmp" "$STATE_APPDESK"
+    [ -s "$STATE_APPDESK" ] || rm -f "$STATE_APPDESK"
+  fi
+
+  if [ -f "$STATE_FLATPAK" ]; then
+    local tmp2="$STATE_FLATPAK.tmp"
+    : > "$tmp2"
+    while IFS='|' read -r id ref key; do
+      [ -n "${id:-}" ] || continue
+      if [ "$id" != "$E_ID" ]; then
+        printf '%s|%s|%s\n' "$id" "$ref" "$key" >> "$tmp2"
+        continue
+      fi
+      any=1
+      if protected_flatpak_key "$ref" "$key"; then
+        info "= $key su $ref tenuta (la usa un'altra voce)"
+        printf '%s|%s|%s\n' "$id" "$ref" "$key" >> "$tmp2"
+        continue
+      fi
+      if have flatpak && flatpak info "$ref" >/dev/null 2>&1; then
+        if flatpak override --user --unset-env="${key%%=*}" "$ref" >/dev/null 2>&1; then
+          info "- ${key%%=*} rimossa dal flatpak $ref"
+        else
+          warn "impossibile rimuovere ${key%%=*} da $ref"
+        fi
+      fi
+    done < "$STATE_FLATPAK"
+    mv -f "$tmp2" "$STATE_FLATPAK"
+    [ -s "$STATE_FLATPAK" ] || rm -f "$STATE_FLATPAK"
+  fi
+
+  if [ "$any" = 0 ]; then
+    info "- nessuna variabile per-gioco registrata per questa voce"
+  fi
+  return 0
+}
+
+restore_watch_item() {
+  if [ ! -f "$STATE_WATCH" ] && [ ! -f "$WATCH_UNIT" ]; then
+    info "- game mode non installato"
+    return 0
+  fi
+  # il watcher, ricevendo SIGTERM, rimette da solo i valori di sessione
+  systemctl --user disable --now bazzite-game-mode.service >/dev/null 2>&1 || true
+  rm -f "$WATCH_UNIT" "$WATCH_BIN"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  if [ -f "$CONF_DIR/game-mode.state" ]; then
+    revert_game_state
+  fi
+  rm -f "$STATE_WATCH" "$PROCS_FILE"
+  info "+ game mode rimosso"
+  return 0
+}
+
+restore_boost_item() {
+  if [ ! -f "$STATE_BOOST" ]; then
+    info "- boost CPU non installato"
+    return 0
+  fi
+  if run_sudo "$BOOST_HELPER" off >/dev/null 2>&1; then
+    info "+ governor riportati ai valori precedenti"
+  fi
+  if run_sudo rm -f "$BOOST_SUDOERS" "$BOOST_HELPER" >/dev/null 2>&1; then
+    info "+ helper e regola sudoers rimossi"
+  else
+    warn "impossibile rimuovere $BOOST_HELPER (serve la password sudo)"
+  fi
+  rm -f "$STATE_BOOST"
+  return 0
+}
+
+restore_appenv_all() {
+  local id kind file key ref saved_id="$E_ID"
+  if [ -f "$STATE_APPDESK" ]; then
+    while IFS='|' read -r id kind file key; do
+      [ -n "${id:-}" ] || continue
+      if [ "$kind" = "desktop" ]; then
+        E_ID="$id"
+        desktop_remove_vars "$file" "$key"
+      fi
+    done < "$STATE_APPDESK"
+    rm -f "$STATE_APPDESK"
+  fi
+  if [ -f "$STATE_FLATPAK" ]; then
+    while IFS='|' read -r id ref key; do
+      [ -n "${id:-}" ] || continue
+      if have flatpak && flatpak info "$ref" >/dev/null 2>&1; then
+        flatpak override --user --unset-env="${key%%=*}" "$ref" >/dev/null 2>&1 \
+          && info "- ${key%%=*} rimossa dal flatpak $ref" || true
+      fi
+    done < "$STATE_FLATPAK"
+    rm -f "$STATE_FLATPAK"
+  fi
+  E_ID="$saved_id"
+  return 0
+}
+
 restore_item() {
   case "$E_TYPE" in
     gset)     restore_gset_item ;;
@@ -516,6 +1046,9 @@ restore_item() {
     sysctl)   revert_sysctl_key "${E_PARAMS%%=*}" ;;
     governor) revert_sysctl_key "scaling_governor" ;;
     action)   info "- operazione una tantum, niente da ripristinare" ;;
+    appenv)   restore_appenv_item ;;
+    watch)    restore_watch_item ;;
+    boost)    restore_boost_item ;;
     *)        warn "tipo sconosciuto: $E_TYPE" ;;
   esac
 }
@@ -567,9 +1100,23 @@ restore_all() {
   step "--- Sistema ---"
   restore_sysctl_all
 
-  rm -f "$BACKUP" "$STATE_UNITS" "$STATE_POWER" "$STATE_ENV"
-  ok "Ripristino completo eseguito.
-     Eseguire il logout per tornare ai valori originali delle variabili d'ambiente."
+  step "--- Giochi specifici ---"
+  restore_appenv_all
+  if [ -f "$STATE_WATCH" ] || [ -f "$WATCH_UNIT" ]; then
+    restore_watch_item
+  else
+    info "- game mode non installato"
+  fi
+  if [ -f "$STATE_BOOST" ]; then
+    restore_boost_item
+  else
+    info "- boost CPU non installato"
+  fi
+
+  rm -f "$BACKUP" "$STATE_UNITS" "$STATE_POWER" "$STATE_ENV" "$STATE_APPDESK" \
+        "$STATE_FLATPAK" "$STATE_WATCH" "$STATE_BOOST" "$PROCS_FILE"
+  rm -f "$CONF_DIR"/*.desktop.orig 2>/dev/null || true
+  ok "Ripristino completo eseguito."
 }
 
 # ------------------------------------------- AMBIENTE APPLICATO "SUBITO"
@@ -616,7 +1163,8 @@ write_env_block() {
 }
 
 remove_env_block() {
-  local file="$1" tmp="$file.tmp.$$"
+  local file="$1"
+  local tmp="$file.tmp.$$"
   [ -f "$file" ] || return 0
   if ! grep -qF "$MARKER_START" "$file" 2>/dev/null; then return 0; fi
   awk -v s="$MARKER_START" -v e="$MARKER_END" \
@@ -625,80 +1173,50 @@ remove_env_block() {
   info "- blocco rimosso da ${file/#$HOME/\~}"
 }
 
-MANAGED_KEYS=()
-
-exec_has_managed() {
-  local f="$1" line k
-  [ -f "$f" ] || return 1
-  line="$(grep -m1 '^Exec=' "$f" 2>/dev/null || true)"
-  [ -n "$line" ] || return 1
-  for k in "${MANAGED_KEYS[@]}"; do
-    case "$line" in
-      *" $k="*|*"Exec=$k="*) return 0 ;;
+# chiavi di assegnazione in testa al comando (il nostro prefisso 'env K=V ...')
+exec_leading_keys() {
+  local line="$1" tok key assign=1
+  local -a toks=()
+  read -ra toks <<< "$line"
+  for tok in "${toks[@]}"; do
+    [ "$assign" = 1 ] || break
+    case "$tok" in
+      env) continue ;;
+      *=*) key="${tok%%=*}"; printf '%s\n' "$key" ;;
+      *) assign=0 ;;
     esac
   done
-  return 1
+  return 0
 }
 
 patch_launchers() {
-  local -a want=("$@")
-  local name over orig exec_line tmp
-  for name in steam.desktop com.heroicgameslauncher.hgl.desktop heroic.desktop lutris.desktop; do
-    over="$HOME/.local/share/applications/$name"
-    orig=""
+  local -a want=() wantkeys=() drop=()
+  local name line k
+  for k in "$@"; do want+=("$k"); wantkeys+=("${k%%=*}"); done
 
-    # sorgente sempre pulita: backup valido > override nostro > file utente > file di sistema
-    local backup="$CONF_DIR/$name.orig"
-    if [ -f "$backup" ]; then
-      if exec_has_managed "$backup"; then
-        rm -f "$backup"          # backup corrotto da una vecchia versione
-      else
-        orig="$backup"
+  for name in $GLOBAL_LAUNCHERS; do
+    local over="$HOME/.local/share/applications/$name"
+    drop=()
+    if [ -f "$over" ]; then
+      line="$(desktop_exec_line "$over")"
+      if [ -n "$line" ]; then
+        while IFS= read -r k; do
+          [ -n "$k" ] || continue
+          case " ${wantkeys[*]:-} " in
+            *" $k "*) ;;
+            *) drop+=("$k") ;;
+          esac
+        done < <(exec_leading_keys "$line")
       fi
     fi
-    if [ -z "${orig:-}" ]; then
-      if [ -f "$over" ] && exec_has_managed "$over" && [ -f "/usr/share/applications/$name" ]; then
-        orig="/usr/share/applications/$name"
-      elif [ -f "$over" ]; then
-        orig="$over"
-      elif [ -f "/usr/share/applications/$name" ]; then
-        orig="/usr/share/applications/$name"
-      else
-        continue
-      fi
+    # togli prima le chiavi non piu' volute (quelle protette restano)
+    if [ "${#drop[@]}" -gt 0 ]; then
+      desktop_remove_vars "$name" "${drop[@]}"
     fi
-
-    exec_line="$(grep -m1 '^Exec=' "$orig" 2>/dev/null | cut -d= -f2- || true)"
-    [ -n "$exec_line" ] || continue
-    case "$exec_line" in env\ *) exec_line="${exec_line#env }";; esac
-
-    if [ "${#want[@]}" -eq 0 ]; then
-      # ripristino: torna al file originale solo se contiene le nostre chiavi
-      if exec_has_managed "$over"; then
-        if [ -f "$CONF_DIR/$name.orig" ]; then
-          cp -p "$CONF_DIR/$name.orig" "$over"
-          rm -f "$CONF_DIR/$name.orig"
-          info "- launcher $name ripristinato (file originale)"
-        elif [ -f "/usr/share/applications/$name" ]; then
-          rm -f "$over"
-          info "- launcher $name ripristinato"
-        fi
-      fi
-      continue
+    # poi assicura quelle volute
+    if [ "${#want[@]}" -gt 0 ]; then
+      desktop_ensure_vars "$name" "${want[@]}"
     fi
-
-    # se tocchiamo il file dell'utente, conservane prima una copia
-    if [ "$orig" = "$over" ] && [ ! -f "$CONF_DIR/$name.orig" ]; then
-      cp -p "$over" "$CONF_DIR/$name.orig"
-      info "+ backup di $name salvato in ~/.config/$APP/"
-    fi
-
-    tmp="$over.tmp.$$"
-    awk -v ne="Exec=env ${want[*]} $exec_line" \
-        '/^Exec=/{if(!done){print ne; done=1}; next} {print}' "$orig" > "$tmp"
-    mv -f "$tmp" "$over"
-    chmod --reference="$orig" "$over" 2>/dev/null || true
-    info "+ $name: variabili inserite nel comando di avvio"
   done
   command -v update-desktop-database >/dev/null 2>&1 \
     && update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
@@ -707,7 +1225,7 @@ patch_launchers() {
     if pgrep -x steam >/dev/null 2>&1 || pgrep -x Steam >/dev/null 2>&1; then
       info "nota: Steam e' in esecuzione → riavvialo per farle valere"
     fi
-    if pgrep -f "Heroic|heroic" >/dev/null 2>&1; then
+    if pgrep -f '[H]eroic' >/dev/null 2>&1; then
       info "nota: Heroic e' in esecuzione → riavvialo per farle valere"
     fi
   fi
@@ -725,16 +1243,6 @@ sync_live() {
   while IFS= read -r line; do
     if [ -n "$line" ]; then oldkeys+=("$line"); fi
   done < <(block_keys)
-
-  # chiavi che gestiamo noi (presenti ora o in precedenza)
-  MANAGED_KEYS=()
-  for k in "${wantkeys[@]}"; do MANAGED_KEYS+=("$k"); done
-  for k in "${oldkeys[@]}"; do
-    case " ${MANAGED_KEYS[*]:-} " in
-      *" $k "*) ;;
-      *) MANAGED_KEYS+=("$k") ;;
-    esac
-  done
 
   step "--- Applicazione subito (senza logout) ---"
 
@@ -845,6 +1353,33 @@ status() {
     fi
   else
     info "- gnome-extensions non disponibile"
+  fi
+
+  echo
+  echo "=== Giochi specifici ==="
+  if [ -f "$STATE_APPDESK" ]; then
+    info "launcher per-gioco  = $(cut -d'|' -f3 "$STATE_APPDESK" 2>/dev/null | sort -u | tr '\n' ' ')"
+  else
+    info "launcher per-gioco  = nessuno"
+  fi
+  if [ -f "$STATE_FLATPAK" ]; then
+    info "override flatpak    = $(cut -d'|' -f2 "$STATE_FLATPAK" 2>/dev/null | sort -u | tr '\n' ' ')"
+  else
+    info "override flatpak    = nessuno"
+  fi
+  if [ -f "$STATE_WATCH" ]; then
+    if systemctl --user is-active --quiet bazzite-game-mode.service 2>/dev/null; then
+      info "game mode           = attivo ($(systemctl --user is-enabled bazzite-game-mode.service 2>/dev/null || echo '?'))"
+    else
+      info "game mode           = installato ma non in esecuzione"
+    fi
+  else
+    info "game mode           = non installato"
+  fi
+  if [ -f "$STATE_BOOST" ]; then
+    info "boost CPU           = installato (attivo solo durante i giochi)"
+  else
+    info "boost CPU           = non installato"
   fi
 
   echo
