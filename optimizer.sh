@@ -60,7 +60,7 @@ run_sudo() {
   if [ -t 0 ]; then
     sudo -v || return 1
   fi
-  sudo -n "$@"
+  sudo -n "$@" 2>/dev/null
 }
 
 E_ID=""; E_GROUP=""; E_NAME=""; E_DANGER=""; E_BENEFIT=""; E_TYPE=""; E_PARAMS=""; E_DESC=""
