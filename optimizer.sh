@@ -611,6 +611,25 @@ status() {
   printf '\n  Applicate: %s su %s\n' "${APPLIED_COUNT:-0}" "${#IDS[@]}"
 
   echo
+  echo "=== Estensioni in conflitto ==="
+  if have gnome-extensions; then
+    local enabled uuid conflicts=0
+    enabled="$(gnome-extensions list --enabled 2>/dev/null || true)"
+    for uuid in compiz-alike-magic-lamp-effect@hermes83.github.com hotedge@jonathan.jdoda.ca; do
+      if printf '%s\n' "$enabled" | grep -qxF "$uuid"; then
+        warn "$uuid"
+        info "   attiva: annulla le ottimizzazioni corrispondenti"
+        conflicts=1
+      fi
+    done
+    if [ "$conflicts" = 0 ]; then
+      info "- nessuna estensione che annulla le ottimizzazioni"
+    fi
+  else
+    info "- gnome-extensions non disponibile"
+  fi
+
+  echo
   echo "=== Sistema ==="
   info "vm.swappiness = $(sysctl -n vm.swappiness 2>/dev/null || echo '?')"
   if [ -f "$GOV_FILE" ]; then

@@ -96,6 +96,18 @@ Le voci di **Sistema** richiedono `sudo`: se il comando viene eseguito senza ter
 
 Dopo il ripristino, eseguire il **logout** perché le variabili d'ambiente tornino ai valori originali.
 
+## Estensioni che annullano le ottimizzazioni
+
+Alcune estensioni GNOME ignorano `enable-animations` o riattivano gli angoli caldi. `bazzite-optimizer status` le segnala:
+
+| Estensione | Effetto | Per disabilitarla |
+| :--- | :--- | :--- |
+| `compiz-alike-magic-lamp-effect` | forza un'animazione di minimizza/ripristino | `gnome-extensions disable compiz-alike-magic-lamp-effect@hermes83.github.com` |
+| `hotedge` | angolo caldo proprio, indipendente da GNOME | `gnome-extensions disable hotedge@jonathan.jdoda.ca` |
+
+Per rimetterle attive: `gnome-extensions enable <uuid>`.
+Le app aperte **prima** del cambio conservano il vecchio valore: vanno riavviate (oppure serve il logout, necessario comunque per le variabili d'ambiente).
+
 ## Suggerimenti extra (manuali)
 
 Opzioni di avvio consigliate per i giochi in **Steam / Heroic**:
